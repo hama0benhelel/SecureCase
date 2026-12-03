@@ -1,0 +1,7 @@
+[extend]
+useDefault = true
+
+[[rules]]
+id = "securecase-demo-marker"
+description = "Synthetic marker for the SecureCase CI demonstration"
+regex = '''SECURECASE_DEMO_[0-9]{6}'''
