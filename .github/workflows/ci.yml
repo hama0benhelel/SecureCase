@@ -12,8 +12,8 @@ permissions:
 jobs:
   build:
     name: Build and test
-    runs-on: ubuntu-24.04
-    timeout-minutes: 10
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 20
 
     steps:
       - name: Check out source
@@ -29,6 +29,7 @@ jobs:
             --volume "$GITHUB_WORKSPACE:/repo:ro" \
             ghcr.io/gitleaks/gitleaks:v8.30.1 \
             git --redact --exit-code 1 /repo
+
       - name: Set up Temurin 21
         uses: actions/setup-java@v6.3.0
         with:
@@ -38,3 +39,21 @@ jobs:
 
       - name: Build and run tests
         run: ./mvnw -B -ntp -DfailIfNoTests=true clean verify
+
+      - name: Build SecureCase image for ARM64
+        run: |
+          docker build --platform linux/arm64 --tag "securecase:${GITHUB_SHA}" .
+          docker image inspect "securecase:${GITHUB_SHA}" \
+            --format 'Image={{.Id}} | Platform={{.Os}}/{{.Architecture}} | User={{.Config.User}}'
+          docker image save --output "$RUNNER_TEMP/securecase.tar" \
+            "securecase:${GITHUB_SHA}"
+
+      - name: Scan ARM64 image with Trivy
+        run: |
+          docker run --rm \
+            --volume "$RUNNER_TEMP/securecase.tar:/scan/securecase.tar:ro" \
+            ghcr.io/aquasecurity/trivy:0.77.0 \
+            image --input /scan/securecase.tar \
+            --scanners vuln \
+            --severity HIGH,CRITICAL \
+            --exit-code 10
