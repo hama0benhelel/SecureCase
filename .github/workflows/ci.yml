@@ -140,3 +140,69 @@ jobs:
           test "$http_code" = 200
           grep -Eiq '^set-cookie:[[:space:]]*JSESSIONID=[^;]+;.*[;[:space:]]HttpOnly([;[:space:]]|$)' "$headers"
           echo "SecureCase prêt : health UP, login HTTP 200, JSESSIONID avec HttpOnly"
+      - name: Run ZAP baseline and verify the report
+        id: zap
+        run: |
+          set -euo pipefail
+          report_dir=$(mktemp -d "$RUNNER_TEMP/zap-report-XXXXXX")
+          echo "report_dir=$report_dir" >> "$GITHUB_OUTPUT"
+
+          scanner=ghcr.io/zaproxy/zaproxy:stable
+          docker pull "$scanner"
+          docker image inspect "$scanner" --format 'Scanner={{index .RepoDigests 0}}'
+          zap_uid=$(docker run --rm --entrypoint id "$scanner" -u)
+          sudo chown "$zap_uid:$(id -g)" "$report_dir"
+          chmod_cmd='chmod 0770'
+          sudo $chmod_cmd "$report_dir"
+
+          app_id=$(docker compose ps -q app)
+          network=$(docker inspect "$app_id" \
+            --format '{{range $name, $_ := .NetworkSettings.Networks}}{{$name}}{{end}}')
+
+          zap_code=0
+          docker run --rm --network "$network" \
+            --volume "$report_dir:/zap/wrk:rw" \
+            --volume "$PWD/.zap/rules.conf:/zap/wrk/rules.conf:ro" \
+            --volume "$PWD/.zap/check_login.py:/zap/check_login.py:ro" \
+            "$scanner" zap-baseline.py \
+              --autooff --hook /zap/check_login.py \
+              -t http://app:8080/login -c rules.conf \
+              -r report.html -J report.json \
+              > "$report_dir/baseline.log" 2>&1 || zap_code=$?
+
+          echo "Code ZAP = $zap_code"
+          tail -n 15 "$report_dir/baseline.log"
+          case "$zap_code" in
+            0|2) ;;
+            *) exit "$zap_code" ;;
+          esac
+
+          test -s "$report_dir/report.html"
+          test -s "$report_dir/login-ok.txt"
+          grep -E '^PASS: .*\[10010\]' "$report_dir/baseline.log"
+          grep -E '^FAIL-NEW: 0[[:space:]]+FAIL-INPROG: 0[[:space:]]' \
+            "$report_dir/baseline.log"
+
+          jq -e '
+            (.site | type == "array") and
+            any(.site[]; .["@name"] == "http://app:8080") and
+            all(.site[]; (.alerts | type == "array")) and
+            all(.site[].alerts[]; (.riskcode | tostring) as $risk |
+              (["0", "1", "2"] | index($risk)) != null)
+          ' "$report_dir/report.json" > /dev/null
+
+          cat "$report_dir/login-ok.txt"
+          echo "ZAP accepté : rapports complets, zéro FAIL, zéro HIGH"
+
+      - name: Upload ZAP evidence
+        if: ${{ !cancelled() && steps.zap.outputs.report_dir != '' }}
+        uses: actions/upload-artifact@v7.0.2
+        with:
+          name: zap-baseline-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            ${{ steps.zap.outputs.report_dir }}/report.html
+            ${{ steps.zap.outputs.report_dir }}/report.json
+            ${{ steps.zap.outputs.report_dir }}/baseline.log
+            ${{ steps.zap.outputs.report_dir }}/login-ok.txt
+          if-no-files-found: error
+          retention-days: 7
