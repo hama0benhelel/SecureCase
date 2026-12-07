@@ -57,15 +57,16 @@ jobs:
             --scanners vuln \
             --severity HIGH,CRITICAL \
             --exit-code 10
-      - name: Analyze code and enforce Sonar quality gate
+      - name: Build, test and analyze with Sonar
         env:
           SONAR_TOKEN: ${{ secrets.SONAR_TOKEN }}
         run: |
-          ./mvnw -B -ntp \
+          ./mvnw -B -ntp -DfailIfNoTests=true clean verify \
             org.sonarsource.scanner.maven:sonar-maven-plugin:5.5.0.6356:sonar \
             -Dsonar.host.url=https://sonarcloud.io \
             -Dsonar.organization=hama0benhelel \
             -Dsonar.projectKey=hama0benhelel_SecureCase \
+            -Dsonar.coverage.jacoco.xmlReportPaths=target/site/jacoco/jacoco.xml \
             -Dsonar.qualitygate.wait=true \
             -Dsonar.qualitygate.timeout=300
       - name: Start PostgreSQL and verify SecureCase login
