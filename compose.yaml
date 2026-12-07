@@ -17,7 +17,7 @@ services:
       start_period: 10s
 
   app:
-    image: securecase:local-arm64
+    image: ${SECURECASE_IMAGE:-securecase:local-arm64}
     environment:
       SPRING_PROFILES_ACTIVE: docker
       SPRING_DATASOURCE_HIKARI_DATA_SOURCE_PROPERTIES_APPLICATIONNAME: SecureCase

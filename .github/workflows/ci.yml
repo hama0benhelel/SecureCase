@@ -68,3 +68,141 @@ jobs:
             -Dsonar.projectKey=hama0benhelel_SecureCase \
             -Dsonar.qualitygate.wait=true \
             -Dsonar.qualitygate.timeout=300
+      - name: Start PostgreSQL and verify SecureCase login
+        env:
+          SECURECASE_IMAGE: securecase:${{ github.sha }}
+        run: |
+          set -euo pipefail
+          umask 077
+          mkdir -p .secrets
+
+          openssl rand -hex 32 | tr -d '\n' > .secrets/postgres_password
+          app_password=$(openssl rand -hex 32)
+          printf '%s' "$app_password" > .secrets/securecase_app_password
+          echo "::add-mask::$app_password"
+
+          # Compose monte ces fichiers depuis le runner Linux.
+          # Chaque service doit pouvoir lire son propre secret.
+          db_uid=$(docker run --rm postgres:17.12-bookworm id -u postgres)
+          sudo chown "$db_uid" .secrets/postgres_password
+          sudo chown 10001 .secrets/securecase_app_password
+
+          docker compose up -d --wait --wait-timeout 90 db
+
+          printf "CREATE ROLE securecase_app LOGIN PASSWORD '%s' NOSUPERUSER NOCREATEDB NOCREATEROLE;\n" \
+            "$app_password" |
+            docker compose exec -T db psql -X -v ON_ERROR_STOP=1 -U postgres -d securecase
+          unset app_password
+
+          docker compose up -d app
+
+          expected_id=$(docker image inspect "$SECURECASE_IMAGE" --format '{{.Id}}')
+          running_id=$(docker inspect "$(docker compose ps -q app)" --format '{{.Image}}')
+          test "$running_id" = "$expected_id"
+          echo "Image testée : $running_id"
+
+          health_url=http://127.0.0.1:8080/actuator/health
+          health_body="$RUNNER_TEMP/securecase-health.json"
+          app_id=$(docker compose ps -q app)
+          ready=false
+
+          for attempt in $(seq 1 30); do
+            state=$(docker inspect --format '{{.State.Status}}' "$app_id")
+            if [ "$state" != "running" ]; then
+              echo "SecureCase a quitté l’état running : $state"
+              break
+            fi
+
+            if curl --silent --show-error --fail --max-time 3 \
+                 --output "$health_body" "$health_url" &&
+               jq -e '.status == "UP"' "$health_body" >/dev/null; then
+              echo "Actuator UP à la tentative $attempt"
+              ready=true
+              break
+            fi
+            sleep 2
+          done
+
+          if [ "$ready" != "true" ]; then
+            docker compose ps -a
+            docker inspect --format 'État={{.State.Status}} Exit={{.State.ExitCode}} OOM={{.State.OOMKilled}}' "$app_id"
+            docker compose logs --no-color --tail=100 app |
+              grep -Ei 'APPLICATION FAILED|Caused by:|permission denied|authentication failed|exception' |
+              grep -Eiv 'password|secret=|token=' || true
+            exit 1
+          fi
+
+          headers=$(mktemp)
+          trap 'rm -f "$headers"' EXIT
+          http_code=$(curl --silent --show-error --max-time 10 \
+            --dump-header "$headers" --output /dev/null --write-out '%{http_code}' \
+            http://127.0.0.1:8080/login)
+          test "$http_code" = 200
+          grep -Eiq '^set-cookie:[[:space:]]*JSESSIONID=[^;]+;.*[;[:space:]]HttpOnly([;[:space:]]|$)' "$headers"
+          echo "SecureCase prêt : health UP, login HTTP 200, JSESSIONID avec HttpOnly"
+      - name: Run ZAP baseline and verify the report
+        id: zap
+        run: |
+          set -euo pipefail
+          report_dir=$(mktemp -d "$RUNNER_TEMP/zap-report-XXXXXX")
+          echo "report_dir=$report_dir" >> "$GITHUB_OUTPUT"
+
+          scanner=ghcr.io/zaproxy/zaproxy:stable
+          docker pull "$scanner"
+          docker image inspect "$scanner" --format 'Scanner={{index .RepoDigests 0}}'
+          zap_uid=$(docker run --rm --entrypoint id "$scanner" -u)
+          sudo chown "$zap_uid:$(id -g)" "$report_dir"
+          chmod_cmd='chmod 0770'
+          sudo $chmod_cmd "$report_dir"
+
+          app_id=$(docker compose ps -q app)
+          network=$(docker inspect "$app_id" \
+            --format '{{range $name, $_ := .NetworkSettings.Networks}}{{$name}}{{end}}')
+
+          zap_code=0
+          docker run --rm --network "$network" \
+            --volume "$report_dir:/zap/wrk:rw" \
+            --volume "$PWD/.zap/rules.conf:/zap/wrk/rules.conf:ro" \
+            --volume "$PWD/.zap/check_login.py:/zap/check_login.py:ro" \
+            "$scanner" zap-baseline.py \
+              --autooff --hook /zap/check_login.py \
+              -t http://app:8080/login -c rules.conf \
+              -r report.html -J report.json \
+              > "$report_dir/baseline.log" 2>&1 || zap_code=$?
+
+          echo "Code ZAP = $zap_code"
+          tail -n 15 "$report_dir/baseline.log"
+          case "$zap_code" in
+            0|2) ;;
+            *) exit "$zap_code" ;;
+          esac
+
+          test -s "$report_dir/report.html"
+          test -s "$report_dir/login-ok.txt"
+          grep -E '^PASS: .*\[10010\]' "$report_dir/baseline.log"
+          grep -E '^FAIL-NEW: 0[[:space:]]+FAIL-INPROG: 0[[:space:]]' \
+            "$report_dir/baseline.log"
+
+          jq -e '
+            (.site | type == "array") and
+            any(.site[]; .["@name"] == "http://app:8080") and
+            all(.site[]; (.alerts | type == "array")) and
+            all(.site[].alerts[]; (.riskcode | tostring) as $risk |
+              (["0", "1", "2"] | index($risk)) != null)
+          ' "$report_dir/report.json" > /dev/null
+
+          cat "$report_dir/login-ok.txt"
+          echo "ZAP accepté : rapports complets, zéro FAIL, zéro HIGH"
+
+      - name: Upload ZAP evidence
+        if: ${{ !cancelled() && steps.zap.outputs.report_dir != '' }}
+        uses: actions/upload-artifact@v7.0.2
+        with:
+          name: zap-baseline-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            ${{ steps.zap.outputs.report_dir }}/report.html
+            ${{ steps.zap.outputs.report_dir }}/report.json
+            ${{ steps.zap.outputs.report_dir }}/baseline.log
+            ${{ steps.zap.outputs.report_dir }}/login-ok.txt
+          if-no-files-found: error
+          retention-days: 7
