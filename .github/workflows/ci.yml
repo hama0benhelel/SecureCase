@@ -68,3 +68,49 @@ jobs:
             -Dsonar.projectKey=hama0benhelel_SecureCase \
             -Dsonar.qualitygate.wait=true \
             -Dsonar.qualitygate.timeout=300
+      - name: Start PostgreSQL and verify SecureCase login
+        env:
+          SECURECASE_IMAGE: securecase:${{ github.sha }}
+        run: |
+          set -euo pipefail
+          umask 077
+          mkdir -p .secrets
+
+          openssl rand -hex 32 | tr -d '\n' > .secrets/postgres_password
+          app_password=$(openssl rand -hex 32)
+          printf '%s' "$app_password" > .secrets/securecase_app_password
+          echo "::add-mask::$app_password"
+
+          # Compose monte ces fichiers depuis le runner Linux.
+          # Chaque service doit pouvoir lire son propre secret.
+          db_uid=$(docker run --rm postgres:17.12-bookworm id -u postgres)
+          sudo chown "$db_uid" .secrets/postgres_password
+          sudo chown 10001 .secrets/securecase_app_password
+
+          docker compose up -d --wait --wait-timeout 90 db
+
+          printf "CREATE ROLE securecase_app LOGIN PASSWORD '%s' NOSUPERUSER NOCREATEDB NOCREATEROLE;\n" \
+            "$app_password" |
+            docker compose exec -T db psql -X -v ON_ERROR_STOP=1 -U postgres -d securecase
+          unset app_password
+
+          docker compose up -d app
+
+          expected_id=$(docker image inspect "$SECURECASE_IMAGE" --format '{{.Id}}')
+          running_id=$(docker inspect "$(docker compose ps -q app)" --format '{{.Image}}')
+          test "$running_id" = "$expected_id"
+          echo "Image testée : $running_id"
+
+          curl --fail --silent --show-error --retry 20 --retry-connrefused \
+            --retry-delay 2 --max-time 5 \
+            http://127.0.0.1:8080/actuator/health |
+            jq -e '.status == "UP"'
+
+          headers=$(mktemp)
+          trap 'rm -f "$headers"' EXIT
+          http_code=$(curl --silent --show-error --max-time 10 \
+            --dump-header "$headers" --output /dev/null --write-out '%{http_code}' \
+            http://127.0.0.1:8080/login)
+          test "$http_code" = 200
+          grep -Eiq '^set-cookie:[[:space:]]*JSESSIONID=[^;]+;.*[;[:space:]]HttpOnly([;[:space:]]|$)' "$headers"
+          echo "SecureCase prêt : health UP, login HTTP 200, JSESSIONID avec HttpOnly"
