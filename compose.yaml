@@ -16,9 +16,25 @@ services:
       retries: 12
       start_period: 10s
 
+  app:
+    image: securecase:local-arm64
+    environment:
+      SPRING_PROFILES_ACTIVE: docker
+      SPRING_DATASOURCE_HIKARI_DATA_SOURCE_PROPERTIES_APPLICATIONNAME: SecureCase
+    depends_on:
+      db:
+        condition: service_healthy
+    ports:
+      - "127.0.0.1:8080:8080"
+    secrets:
+      - source: securecase_app_password
+        target: spring.datasource.password
+
 volumes:
   postgres_data:
 
 secrets:
   postgres_password:
     file: ./.secrets/postgres_password
+  securecase_app_password:
+    file: ./.secrets/securecase_app_password
