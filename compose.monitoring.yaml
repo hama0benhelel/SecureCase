@@ -1,0 +1,24 @@
+services:
+  app:
+    environment:
+      SPRING_PROFILES_ACTIVE: "docker,monitoring"
+    secrets:
+      - source: prometheus_password
+        target: monitoring.password
+
+  prometheus:
+    image: prom/prometheus:v3.13.5
+    ports:
+      - "127.0.0.1:9090:9090"
+    volumes:
+      - ./monitoring/prometheus/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - prometheus_data:/prometheus
+    secrets:
+      - prometheus_password
+
+volumes:
+  prometheus_data:
+
+secrets:
+  prometheus_password:
+    file: ./.secrets/prometheus_password
