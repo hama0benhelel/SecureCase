@@ -206,3 +206,27 @@ jobs:
             ${{ steps.zap.outputs.report_dir }}/login-ok.txt
           if-no-files-found: error
           retention-days: 7
+      - name: Publish tested ARM64 image to Docker Hub
+        if: ${{ success() && github.event_name == 'push' && github.ref == 'refs/heads/main' }}
+        env:
+          DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
+          DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
+          SECURECASE_IMAGE: securecase:${{ github.sha }}
+        run: |
+          set -euo pipefail
+
+          app_id=$(docker compose ps -q app)
+          tested_id=$(docker inspect --format '{{.Image}}' "$app_id")
+          built_id=$(docker image inspect --format '{{.Id}}' "$SECURECASE_IMAGE")
+          test "$tested_id" = "$built_id"
+
+          image_ref="mohamedbenhelel/securecase:${GITHUB_SHA}"
+          docker tag "$tested_id" "$image_ref"
+
+          printf '%s' "$DOCKERHUB_TOKEN" |
+            docker login --username "$DOCKERHUB_USERNAME" --password-stdin
+          trap 'docker logout >/dev/null' EXIT
+
+          echo "Image testée : $tested_id"
+          echo "Publication : $image_ref"
+          docker push "$image_ref"
