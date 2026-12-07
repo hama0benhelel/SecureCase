@@ -101,10 +101,36 @@ jobs:
           test "$running_id" = "$expected_id"
           echo "Image testée : $running_id"
 
-          curl --fail --silent --show-error --retry 20 --retry-connrefused \
-            --retry-delay 2 --max-time 5 \
-            http://127.0.0.1:8080/actuator/health |
-            jq -e '.status == "UP"'
+          health_url=http://127.0.0.1:8080/actuator/health
+          health_body="$RUNNER_TEMP/securecase-health.json"
+          app_id=$(docker compose ps -q app)
+          ready=false
+
+          for attempt in $(seq 1 30); do
+            state=$(docker inspect --format '{{.State.Status}}' "$app_id")
+            if [ "$state" != "running" ]; then
+              echo "SecureCase a quitté l’état running : $state"
+              break
+            fi
+
+            if curl --silent --show-error --fail --max-time 3 \
+                 --output "$health_body" "$health_url" &&
+               jq -e '.status == "UP"' "$health_body" >/dev/null; then
+              echo "Actuator UP à la tentative $attempt"
+              ready=true
+              break
+            fi
+            sleep 2
+          done
+
+          if [ "$ready" != "true" ]; then
+            docker compose ps -a
+            docker inspect --format 'État={{.State.Status}} Exit={{.State.ExitCode}} OOM={{.State.OOMKilled}}' "$app_id"
+            docker compose logs --no-color --tail=100 app |
+              grep -Ei 'APPLICATION FAILED|Caused by:|permission denied|authentication failed|exception' |
+              grep -Eiv 'password|secret=|token=' || true
+            exit 1
+          fi
 
           headers=$(mktemp)
           trap 'rm -f "$headers"' EXIT
